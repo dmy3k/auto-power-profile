@@ -78,14 +78,15 @@ class UpowerProxyMock {
         warningLevel !== undefined ? warningLevel : this.warningLevel;
       this.energyRate = energyRate !== undefined ? energyRate : this.energyRate;
 
-      // Update LinePowerProxyMock state BEFORE triggering handlers
+      // Keep the line-power device's Online flag in sync when explicitly set,
+      // but only the battery device's own handlers fire here: a battery property
+      // change does not emit the line-power device's g-properties-changed signal.
+      // Line-power transitions are driven exclusively via LinePowerProxyMock._state.update.
       if (online !== undefined) {
         LinePowerProxyMock._state.online = online;
       }
 
-      // Trigger all handlers after state is updated
       this.handlers.forEach((x) => x());
-      LinePowerProxyMock._state.handlers.forEach((x) => x());
     }
   };
 

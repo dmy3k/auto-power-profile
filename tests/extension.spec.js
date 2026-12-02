@@ -8,6 +8,7 @@ import {
   LinePowerProxyMock
 } from "./__mocks__/gi/Gio.js";
 import { Extension } from "./__mocks__/resource/org/gnome/shell/extensions/extension.js";
+import { PowerProfilesDbus } from "../lib/powerProfilesDbus.js";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -42,697 +43,716 @@ afterEach(() => {
   jest.restoreAllMocks();
 });
 
-test("extension enabled successfully", async () => {
-  expect(AutoPowerProfile).toBeDefined();
+describe("Enable & basic profile switching", () => {
+  test("extension enabled successfully", async () => {
+    expect(AutoPowerProfile).toBeDefined();
 
-  const p = new AutoPowerProfile();
-  expect(p.enable).toBeDefined();
+    const p = new AutoPowerProfile();
+    expect(p.enable).toBeDefined();
 
-  p.enable();
-  await sleep(10);
+    p.enable();
+    await sleep(10);
 
-  // Verify proxies are initialized
-  expect(p._upowerDbus).toBeDefined();
-  expect(p._powerProfilesDbus).toBeDefined();
+    // Verify proxies are initialized
+    expect(p._upowerDbus).toBeDefined();
+    expect(p._powerProfilesDbus).toBeDefined();
+  });
+
+  test("starts in performance profile on AC according to settings", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.CHARGING,
+      percentage: 5,
+      warningLevel: DeviceLevel.NONE
+    });
+
+    const p = new AutoPowerProfile();
+
+    p.enable();
+
+    await sleep(10);
+
+    expect(p._upowerDbus).toBeDefined();
+    expect(p._powerProfilesDbus).toBeDefined();
+
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
+  });
+
+  test("switch from balanced to power-saver when low-battery threshold reached", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      percentage: 29,
+      warningLevel: DeviceLevel.NONE
+    });
+
+    const p = new AutoPowerProfile();
+
+    p.enable();
+    await sleep(10);
+
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      percentage: 29,
+      warningLevel: DeviceLevel.NONE
+    });
+    await sleep(10);
+
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
+
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      percentage: 24,
+      warningLevel: DeviceLevel.LOW
+    });
+    await sleep(10);
+
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
+  });
+
+  test("switch from power-saver to performance when AC connected", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      percentage: 24,
+      warningLevel: DeviceLevel.LOW
+    });
+
+    const p = new AutoPowerProfile();
+
+    p.enable();
+    await sleep(10);
+
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
+
+    UpowerProxyMock._state.update({
+      state: DeviceState.CHARGING,
+      percentage: 24,
+      warningLevel: DeviceLevel.NONE
+    });
+    await sleep(10);
+
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
+  });
+
+  test("switch to balanced after corresponding setting changed", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      percentage: 29,
+      warningLevel: DeviceLevel.NONE
+    });
+
+    const p = new AutoPowerProfile();
+
+    p.enable();
+    await sleep(10);
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
+
+    UpowerProxyMock._state.update({
+      warningLevel: DeviceLevel.LOW
+    });
+    await sleep(10);
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
+  });
 });
 
-test("starts in performance profile on AC according to settings", async () => {
-  UpowerProxyMock._state.update({
-    state: DeviceState.CHARGING,
-    percentage: 5,
-    warningLevel: DeviceLevel.NONE
+describe("Lap mode (performance degraded)", () => {
+  test("handles lap-mode when on performance while plugged in", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.CHARGING,
+      percentage: 29,
+      warningLevel: DeviceLevel.NONE
+    });
+
+    const p = new AutoPowerProfile();
+
+    p.enable();
+    await sleep(10);
+
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
+
+    jest.useFakeTimers();
+
+    PowerProfilesProxyMock._state.notifyPerformanceDegraded();
+    jest.runAllTicks();
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
+
+    jest.advanceTimersByTime(10000);
+    jest.useRealTimers();
+
+    await sleep(10);
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
   });
 
-  const p = new AutoPowerProfile();
+  test("ignores lap-mode when on battery", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      percentage: 33,
+      warningLevel: DeviceLevel.NONE
+    });
 
-  p.enable();
+    const p = new AutoPowerProfile();
 
-  await sleep(10);
+    p.enable();
+    await sleep(10);
 
-  expect(p._upowerDbus).toBeDefined();
-  expect(p._powerProfilesDbus).toBeDefined();
+    p._powerProfilesDbus._proxy.ActiveProfile = "performance";
+    await sleep(10);
 
-  jest.spyOn(p._upowerDbus._proxy, "connect");
-  jest.spyOn(p._powerProfilesDbus._proxy, "connect");
+    jest.useFakeTimers();
 
-  expect(p._upowerDbus._proxy.connect).toBeDefined();
-  expect(p._powerProfilesDbus._proxy.connect).toBeDefined();
+    PowerProfilesProxyMock._state.notifyPerformanceDegraded();
+    jest.runAllTicks();
 
-  expect(p._powerProfilesDbus.activeProfile).toBe("performance");
+    await jest.advanceTimersByTimeAsync(10000);
+    jest.useRealTimers();
+
+    await sleep(10);
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
+  });
 });
 
-test("switch from balanced to power-saver when low-battery threshold reached", async () => {
-  UpowerProxyMock._state.update({
-    state: DeviceState.DISCHARGING,
-    percentage: 29,
-    warningLevel: DeviceLevel.NONE
+describe("Extension disable & cleanup", () => {
+  test("extension disabled successfully and cleans up resources", async () => {
+    const p = new AutoPowerProfile();
+
+    p.enable();
+    await sleep(10);
+
+    // Verify proxies were created
+    expect(p._upowerDbus).toBeDefined();
+    expect(p._powerProfilesDbus).toBeDefined();
+    expect(p._settings).toBeDefined();
+    expect(p._perfAppTracker).toBeDefined();
+    expect(UpowerProxyMock._state.handlers).toHaveLength(1);
+    expect(LinePowerProxyMock._state.handlers).toHaveLength(1);
+
+    p.disable();
+    await sleep(10);
+
+    // Verify proxies and settings were cleaned up
+    expect(p._upowerDbus).toBeNull();
+    expect(p._powerProfilesDbus).toBeNull();
+    expect(p._settings).toBeNull();
+    expect(p._perfAppTracker).toBeNull();
+    expect(UpowerProxyMock._state.handlers).toHaveLength(0);
+    expect(LinePowerProxyMock._state.handlers).toHaveLength(0);
   });
-
-  const p = new AutoPowerProfile();
-
-  p.enable();
-  await sleep(10);
-
-  UpowerProxyMock._state.update({
-    state: DeviceState.DISCHARGING,
-    percentage: 29,
-    warningLevel: DeviceLevel.NONE
-  });
-  await sleep(10);
-
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
-
-  UpowerProxyMock._state.update({
-    state: DeviceState.DISCHARGING,
-    percentage: 24,
-    warningLevel: DeviceLevel.LOW
-  });
-  await sleep(10);
-
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
 });
 
-test("switch from power-saver to performance when AC connected", async () => {
-  UpowerProxyMock._state.update({
-    state: DeviceState.DISCHARGING,
-    percentage: 24,
-    warningLevel: DeviceLevel.LOW
+describe("Low-battery warning levels & battery default", () => {
+  test("uses power-saver on CRITICAL warning level", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      percentage: 10,
+      warningLevel: DeviceLevel.CRITICAL
+    });
+
+    const p = new AutoPowerProfile();
+
+    p.enable();
+    await sleep(10);
+
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
   });
 
-  const p = new AutoPowerProfile();
+  test("uses power-saver on ACTION warning level", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      percentage: 5,
+      warningLevel: DeviceLevel.ACTION
+    });
 
-  p.enable();
-  await sleep(10);
+    const p = new AutoPowerProfile();
 
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
+    p.enable();
+    await sleep(10);
 
-  UpowerProxyMock._state.update({
-    state: DeviceState.CHARGING,
-    percentage: 24,
-    warningLevel: DeviceLevel.NONE
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
   });
-  await sleep(10);
 
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
+  test("respects battery default setting when battery is not low", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      percentage: 50,
+      warningLevel: DeviceLevel.NONE
+    });
+
+    Extension._mock.update({ bat: "power-saver" });
+
+    const p = new AutoPowerProfile();
+
+    p.enable();
+    await sleep(10);
+
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
+  });
 });
 
-test("switch to balanced after corresponding setting changed", async () => {
-  UpowerProxyMock._state.update({
-    state: DeviceState.DISCHARGING,
-    percentage: 29,
-    warningLevel: DeviceLevel.NONE
+describe("User & external profile overrides", () => {
+  test("user can manually override profile on AC", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.CHARGING,
+      online: true,
+      percentage: 80,
+      warningLevel: DeviceLevel.NONE
+    });
+
+    Extension._mock.state.ac = "performance";
+
+    const p = new AutoPowerProfile();
+
+    p.enable();
+    await sleep(10);
+
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
+
+    // Clear the requested profile to simulate user change
+    p._requestedProfile = null;
+
+    // Simulate user manually changing to balanced
+    PowerProfilesProxyMock._state.ActiveProfile = "balanced";
+    await sleep(10); // Give more time for async handlers
+
+    // Profile should be changed
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
   });
 
-  const p = new AutoPowerProfile();
+  test("user can manually override profile on battery (not low)", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      percentage: 60,
+      warningLevel: DeviceLevel.NONE
+    });
 
-  p.enable();
-  await sleep(10);
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
+    Extension._mock.state.bat = "balanced";
 
-  UpowerProxyMock._state.update({
-    warningLevel: DeviceLevel.LOW
+    const p = new AutoPowerProfile();
+
+    p.enable();
+    await sleep(10);
+
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
+
+    // Clear the requested profile to simulate user change
+    p._requestedProfile = null;
+
+    // Simulate user manually changing to power-saver
+    PowerProfilesProxyMock._state.ActiveProfile = "power-saver";
+    await sleep(10); // Give more time for async handlers
+
+    // Profile should be changed
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
   });
-  await sleep(10);
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
+
+  test("does not overwrite battery profile when external agent switches to performance during AC plug-in", async () => {
+    // Reproduces the bug where _currentProfile stays null because switchProfile
+    // returns early (profile already matches), leaving _requestedProfile stale.
+    // A subsequent external profile change was then misclassified as user intent.
+
+    // Start on battery, both profiles set to balanced, daemon already at balanced
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      online: false,
+      percentage: 60,
+      warningLevel: DeviceLevel.NONE
+    });
+    Extension._mock.update({ ac: "balanced", bat: "balanced" });
+    PowerProfilesProxyMock._state.ActiveProfile = "balanced";
+    Extension._mock.state["remember-user-profile"] = true;
+
+    const p = new AutoPowerProfile();
+    p.enable();
+    await sleep(10);
+
+    // Sanity: profile is balanced, _currentProfile must be settled (not null)
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
+    expect(p._currentProfile).toBe("balanced");
+
+    const settingsSpy = jest.spyOn(Extension._mock, "set_string");
+
+    // Plug in AC
+    UpowerProxyMock._state.update({
+      state: DeviceState.CHARGING,
+      online: true,
+      percentage: 61,
+      warningLevel: DeviceLevel.NONE
+    });
+    await sleep(10);
+
+    // Simulate an external agent (e.g. GNOME Quick Settings) switching to performance
+    PowerProfilesProxyMock._state.ActiveProfile = "performance";
+    await sleep(10);
+
+    // The stored battery profile must NOT have been overwritten
+    expect(Extension._mock.state.bat).toBe("balanced");
+    // AC profile also must not have been overwritten
+    expect(Extension._mock.state.ac).toBe("balanced");
+  });
+
+  test("does not update settings when user changes profile during low battery", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      percentage: 15,
+      warningLevel: DeviceLevel.LOW
+    });
+
+    const originalBatSetting = Extension._mock.state.bat;
+
+    const p = new AutoPowerProfile();
+
+    p.enable();
+    await sleep(10);
+
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
+
+    // Simulate user manually trying to change profile during low battery
+    const settingsSpy = jest.spyOn(Extension._mock, "set_string");
+    PowerProfilesProxyMock._state.ActiveProfile = "balanced";
+    await sleep(10);
+
+    // Extension should NOT update the battery default setting
+    expect(settingsSpy).not.toHaveBeenCalled();
+    expect(Extension._mock.state.bat).toBe(originalBatSetting);
+  });
 });
 
-test("handles lap-mode when on performance while pluggen in", async () => {
-  UpowerProxyMock._state.update({
-    state: DeviceState.CHARGING,
-    percentage: 29,
-    warningLevel: DeviceLevel.NONE
+describe("AC/battery & power-source detection", () => {
+  test("switches to balanced profile when settings change from AC to battery", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.CHARGING,
+      percentage: 80,
+      warningLevel: DeviceLevel.NONE
+    });
+
+    Extension._mock.update({ ac: "performance", bat: "balanced" });
+
+    const p = new AutoPowerProfile();
+
+    p.enable();
+    await sleep(10);
+
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
+
+    // Unplug the charger
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      percentage: 80,
+      warningLevel: DeviceLevel.NONE
+    });
+    await sleep(10);
+
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
   });
 
-  const p = new AutoPowerProfile();
+  test("handles device without battery", async () => {
+    // Set fields directly (not via _state.update) because a battery-less device
+    // reports state=UNKNOWN (0) and percentage=undefined, which the update()
+    // helper cannot express.
+    UpowerProxyMock._state.state = DeviceState.UNKNOWN;
+    UpowerProxyMock._state.percentage = undefined;
+    UpowerProxyMock._state.online = true;
+    UpowerProxyMock._state.warningLevel = DeviceLevel.NONE;
 
-  p.enable();
-  await sleep(10);
+    Extension._mock.state.ac = "performance";
 
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
+    const p = new AutoPowerProfile();
 
-  jest.useFakeTimers();
+    p.enable();
+    await sleep(10);
 
-  PowerProfilesProxyMock._state.notifyPerformanceDegraded();
-  jest.runAllTicks();
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
+    // Should use AC default for desktop without battery
+    // When battery state is UNKNOWN and percentage is undefined, onBattery = false
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
+  });
 
-  jest.advanceTimersByTime(10000);
-  jest.useRealTimers();
+  test("uses Online property to detect AC power when battery present", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.CHARGING,
+      online: true,
+      percentage: 50,
+      warningLevel: DeviceLevel.NONE
+    });
 
-  await sleep(10);
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
+    Extension._mock.update({ ac: "performance", bat: "balanced" });
+
+    const p = new AutoPowerProfile();
+
+    p.enable();
+    await sleep(10);
+
+    // Should be on AC (Online=true)
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
+
+    // Unplug - Online becomes false even though state might still be CHARGING momentarily
+    UpowerProxyMock._state.update({
+      state: DeviceState.CHARGING,
+      online: false,
+      percentage: 50,
+      warningLevel: DeviceLevel.NONE
+    });
+    await sleep(10);
+
+    // Should switch to battery profile because Online=false
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
+  });
+
+  test("restores AC profile on disconnect/reconnect reported only by line power device", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      online: true,
+      percentage: 60,
+      warningLevel: DeviceLevel.NONE
+    });
+    Extension._mock.update({ ac: "balanced", bat: "power-saver" });
+
+    const p = new AutoPowerProfile();
+    p.enable();
+    await sleep(10);
+
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
+
+    LinePowerProxyMock._state.update({ online: false });
+    await sleep(10);
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
+
+    LinePowerProxyMock._state.update({ online: true });
+    await sleep(10);
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
+    p.disable();
+  });
+
+  test("handles PENDING_DISCHARGE state correctly", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.PENDING_DISCHARGE,
+      online: false,
+      percentage: 80,
+      warningLevel: DeviceLevel.NONE
+    });
+
+    Extension._mock.update({ ac: "performance", bat: "balanced" });
+
+    const p = new AutoPowerProfile();
+
+    p.enable();
+    await sleep(10);
+
+    // PENDING_DISCHARGE should use battery profile
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
+  });
 });
 
-test("ignores lap-mode when on battery", async () => {
-  UpowerProxyMock._state.update({
-    state: DeviceState.DISCHARGING,
-    percentage: 33,
-    warningLevel: DeviceLevel.NONE
+describe("Settings changes & restore on disable", () => {
+  test("switches profile when AC setting is changed", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.CHARGING,
+      percentage: 80,
+      warningLevel: DeviceLevel.NONE
+    });
+
+    Extension._mock.update({ ac: "performance" });
+
+    const p = new AutoPowerProfile();
+
+    p.enable();
+    await sleep(10);
+
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
+
+    // User changes AC default to balanced
+    Extension._mock.update({ ac: "balanced" });
+    await sleep(10);
+
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
   });
 
-  const p = new AutoPowerProfile();
+  test("switches profile when battery setting is changed", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      percentage: 60,
+      warningLevel: DeviceLevel.NONE
+    });
 
-  p.enable();
-  await sleep(10);
+    Extension._mock.update({ bat: "balanced" });
 
-  p._powerProfilesDbus._proxy.ActiveProfile = "performance";
-  await sleep(10);
+    const p = new AutoPowerProfile();
 
-  jest.useFakeTimers();
+    p.enable();
+    await sleep(10);
 
-  PowerProfilesProxyMock._state.notifyPerformanceDegraded();
-  jest.runAllTicks();
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
 
-  await jest.advanceTimersByTimeAsync(10000);
-  jest.useRealTimers();
+    // User changes battery default to power-saver
+    Extension._mock.update({ bat: "power-saver" });
+    await sleep(10);
 
-  await sleep(10);
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
+  });
+
+  test("restores to balanced profile on disable", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.CHARGING,
+      online: true,
+      percentage: 80,
+      warningLevel: DeviceLevel.NONE
+    });
+
+    Extension._mock.state.ac = "performance";
+
+    const p = new AutoPowerProfile();
+
+    p.enable();
+    await sleep(10);
+
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
+
+    // Save reference before disable
+    const profileProxy = p._powerProfilesDbus._proxy;
+
+    p.disable();
+    await sleep(10);
+
+    // Check on the saved reference since p._powerProfilesDbus._proxy is nulled
+    expect(profileProxy.ActiveProfile).toBe("balanced");
+  });
 });
 
-test("extension disabled successfully and cleans up resources", async () => {
-  const p = new AutoPowerProfile();
+describe("Low-battery warning transitions", () => {
+  test("transitions from LOW to CRITICAL warning level", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      percentage: 50,
+      warningLevel: DeviceLevel.NONE
+    });
 
-  p.enable();
-  await sleep(10);
+    Extension._mock.update({ bat: "balanced" });
 
-  // Verify proxies were created
-  expect(p._upowerDbus).toBeDefined();
-  expect(p._powerProfilesDbus).toBeDefined();
-  expect(p._settings).toBeDefined();
-  expect(p._perfAppTracker).toBeDefined();
-  expect(UpowerProxyMock._state.handlers).toHaveLength(1);
-  expect(LinePowerProxyMock._state.handlers).toHaveLength(1);
+    const p = new AutoPowerProfile();
 
-  p.disable();
-  await sleep(10);
+    p.enable();
+    await sleep(10);
 
-  // Verify proxies and settings were cleaned up
-  expect(p._upowerDbus).toBeNull();
-  expect(p._powerProfilesDbus).toBeNull();
-  expect(p._settings).toBeNull();
-  expect(p._perfAppTracker).toBeNull();
-  expect(UpowerProxyMock._state.handlers).toHaveLength(0);
-  expect(LinePowerProxyMock._state.handlers).toHaveLength(0);
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
+
+    // Battery gets low
+    UpowerProxyMock._state.update({
+      percentage: 15,
+      warningLevel: DeviceLevel.LOW
+    });
+    await sleep(10);
+
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
+
+    // Battery gets critical
+    UpowerProxyMock._state.update({
+      percentage: 8,
+      warningLevel: DeviceLevel.CRITICAL
+    });
+    await sleep(10);
+
+    // Should remain in power-saver
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
+  });
+
+  test("exits low battery mode when charged above threshold", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      percentage: 15,
+      warningLevel: DeviceLevel.LOW
+    });
+
+    Extension._mock.update({ bat: "balanced" });
+
+    const p = new AutoPowerProfile();
+
+    p.enable();
+    await sleep(10);
+
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
+
+    // Connect charger and battery level increases
+    UpowerProxyMock._state.update({
+      state: DeviceState.CHARGING,
+      percentage: 25,
+      warningLevel: DeviceLevel.NONE
+    });
+    await sleep(10);
+
+    // Should switch to AC profile
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
+
+    // Disconnect charger but battery is no longer low
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      percentage: 25,
+      warningLevel: DeviceLevel.NONE
+    });
+    await sleep(10);
+
+    // Should use battery default, not power-saver
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
+  });
 });
 
-test("uses power-saver on CRITICAL warning level", async () => {
-  UpowerProxyMock._state.update({
-    state: DeviceState.DISCHARGING,
-    percentage: 10,
-    warningLevel: DeviceLevel.CRITICAL
+describe("GNOME low-battery setting", () => {
+  test("respects GNOME low battery setting when disabled", async () => {
+    // Disable GNOME's automatic low battery power-saver
+    SettingsMock._state["power-saver-profile-on-low-battery"] = false;
+
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      percentage: 15,
+      warningLevel: DeviceLevel.LOW
+    });
+
+    Extension._mock.update({ bat: "balanced" });
+
+    const p = new AutoPowerProfile();
+
+    p.enable();
+    await sleep(10);
+
+    // Should use battery default instead of power-saver when GNOME setting is disabled
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
+
+    // Re-enable for other tests
+    SettingsMock._state["power-saver-profile-on-low-battery"] = true;
   });
 
-  const p = new AutoPowerProfile();
+  test("reacts to GNOME low battery setting changes", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      percentage: 15,
+      warningLevel: DeviceLevel.LOW
+    });
 
-  p.enable();
-  await sleep(10);
+    Extension._mock.update({ bat: "balanced" });
 
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
-});
+    const p = new AutoPowerProfile();
 
-test("uses power-saver on ACTION warning level", async () => {
-  UpowerProxyMock._state.update({
-    state: DeviceState.DISCHARGING,
-    percentage: 5,
-    warningLevel: DeviceLevel.ACTION
+    p.enable();
+    await sleep(10);
+
+    // Initially should use power-saver (GNOME setting is enabled by default)
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
+
+    // Disable GNOME's automatic low battery power-saver
+    SettingsMock._state["power-saver-profile-on-low-battery"] = false;
+
+    // Trigger settings change
+    SettingsMock._state.handlers.forEach((handler) => handler());
+    await sleep(10);
+
+    // Should now use battery default
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
+
+    // Re-enable GNOME setting
+    SettingsMock._state["power-saver-profile-on-low-battery"] = true;
+
+    // Trigger settings change
+    SettingsMock._state.handlers.forEach((handler) => handler());
+    await sleep(10);
+
+    // Should go back to power-saver
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
   });
-
-  const p = new AutoPowerProfile();
-
-  p.enable();
-  await sleep(10);
-
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
-});
-
-test("respects battery default setting when battery is not low", async () => {
-  UpowerProxyMock._state.update({
-    state: DeviceState.DISCHARGING,
-    percentage: 50,
-    warningLevel: DeviceLevel.NONE
-  });
-
-  Extension._mock.update({ bat: "power-saver" });
-
-  const p = new AutoPowerProfile();
-
-  p.enable();
-  await sleep(10);
-
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
-});
-
-test("user can manually override profile on AC", async () => {
-  UpowerProxyMock._state.state = DeviceState.CHARGING;
-  UpowerProxyMock._state.online = true;
-  UpowerProxyMock._state.percentage = 80;
-  UpowerProxyMock._state.warningLevel = DeviceLevel.NONE;
-
-  Extension._mock.state.ac = "performance";
-
-  const p = new AutoPowerProfile();
-
-  p.enable();
-  await sleep(10);
-
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
-
-  // Clear the requested profile to simulate user change
-  p._requestedProfile = null;
-
-  // Simulate user manually changing to balanced
-  PowerProfilesProxyMock._state.ActiveProfile = "balanced";
-  await sleep(10); // Give more time for async handlers
-
-  // Profile should be changed
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
-});
-
-test("user can manually override profile on battery (not low)", async () => {
-  UpowerProxyMock._state.state = DeviceState.DISCHARGING;
-  UpowerProxyMock._state.percentage = 60;
-  UpowerProxyMock._state.warningLevel = DeviceLevel.NONE;
-
-  Extension._mock.state.bat = "balanced";
-
-  const p = new AutoPowerProfile();
-
-  p.enable();
-  await sleep(10);
-
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
-
-  // Clear the requested profile to simulate user change
-  p._requestedProfile = null;
-
-  // Simulate user manually changing to power-saver
-  PowerProfilesProxyMock._state.ActiveProfile = "power-saver";
-  await sleep(10); // Give more time for async handlers
-
-  // Profile should be changed
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
-});
-
-test("does not overwrite battery profile when external agent switches to performance during AC plug-in", async () => {
-  // Reproduces the bug where _currentProfile stays null because switchProfile
-  // returns early (profile already matches), leaving _requestedProfile stale.
-  // A subsequent external profile change was then misclassified as user intent.
-
-  // Start on battery, both profiles set to balanced, daemon already at balanced
-  UpowerProxyMock._state.update({
-    state: DeviceState.DISCHARGING,
-    online: false,
-    percentage: 60,
-    warningLevel: DeviceLevel.NONE
-  });
-  Extension._mock.update({ ac: "balanced", bat: "balanced" });
-  PowerProfilesProxyMock._state.ActiveProfile = "balanced";
-  Extension._mock.state["remember-user-profile"] = true;
-
-  const p = new AutoPowerProfile();
-  p.enable();
-  await sleep(10);
-
-  // Sanity: profile is balanced, _currentProfile must be settled (not null)
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
-  expect(p._currentProfile).toBe("balanced");
-
-  const settingsSpy = jest.spyOn(Extension._mock, "set_string");
-
-  // Plug in AC
-  UpowerProxyMock._state.update({
-    state: DeviceState.CHARGING,
-    online: true,
-    percentage: 61,
-    warningLevel: DeviceLevel.NONE
-  });
-  await sleep(10);
-
-  // Simulate an external agent (e.g. GNOME Quick Settings) switching to performance
-  PowerProfilesProxyMock._state.ActiveProfile = "performance";
-  await sleep(10);
-
-  // The stored battery profile must NOT have been overwritten
-  expect(Extension._mock.state.bat).toBe("balanced");
-  // AC profile also must not have been overwritten
-  expect(Extension._mock.state.ac).toBe("balanced");
-});
-
-test("does not update settings when user changes profile during low battery", async () => {
-  UpowerProxyMock._state.state = DeviceState.DISCHARGING;
-  UpowerProxyMock._state.percentage = 15;
-  UpowerProxyMock._state.warningLevel = DeviceLevel.LOW;
-
-  const originalBatSetting = Extension._mock.state.bat;
-
-  const p = new AutoPowerProfile();
-
-  p.enable();
-  await sleep(10);
-
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
-
-  // Simulate user manually trying to change profile during low battery
-  const settingsSpy = jest.spyOn(Extension._mock, "set_string");
-  PowerProfilesProxyMock._state.ActiveProfile = "balanced";
-  await sleep(10);
-
-  // Extension should NOT update the battery default setting
-  expect(settingsSpy).not.toHaveBeenCalled();
-  expect(Extension._mock.state.bat).toBe(originalBatSetting);
-});
-
-test("switches to balanced profile when settings change from AC to battery", async () => {
-  UpowerProxyMock._state.update({
-    state: DeviceState.CHARGING,
-    percentage: 80,
-    warningLevel: DeviceLevel.NONE
-  });
-
-  Extension._mock.update({ ac: "performance", bat: "balanced" });
-
-  const p = new AutoPowerProfile();
-
-  p.enable();
-  await sleep(10);
-
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
-
-  // Unplug the charger
-  UpowerProxyMock._state.update({
-    state: DeviceState.DISCHARGING,
-    percentage: 80,
-    warningLevel: DeviceLevel.NONE
-  });
-  await sleep(10);
-
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
-});
-
-test("handles device without battery", async () => {
-  UpowerProxyMock._state.state = DeviceState.UNKNOWN;
-  UpowerProxyMock._state.percentage = undefined;
-  UpowerProxyMock._state.online = true;
-  UpowerProxyMock._state.warningLevel = DeviceLevel.NONE;
-
-  Extension._mock.state.ac = "performance";
-
-  const p = new AutoPowerProfile();
-
-  p.enable();
-  await sleep(10);
-
-  // Should use AC default for desktop without battery
-  // When battery state is UNKNOWN and percentage is undefined, onBattery = false
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
-});
-
-test("uses Online property to detect AC power when battery present", async () => {
-  UpowerProxyMock._state.update({
-    state: DeviceState.CHARGING,
-    online: true,
-    percentage: 50,
-    warningLevel: DeviceLevel.NONE
-  });
-
-  Extension._mock.update({ ac: "performance", bat: "balanced" });
-
-  const p = new AutoPowerProfile();
-
-  p.enable();
-  await sleep(20); // Increased to allow time for line power device initialization
-
-  // Should be on AC (Online=true)
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
-
-  // Unplug - Online becomes false even though state might still be CHARGING momentarily
-  UpowerProxyMock._state.update({
-    state: DeviceState.CHARGING,
-    online: false,
-    percentage: 50,
-    warningLevel: DeviceLevel.NONE
-  });
-  await sleep(20); // Increased to allow time for profile switch
-
-  // Should switch to battery profile because Online=false
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
-});
-
-test("restores AC profile on disconnect/reconnect reported only by line power device", async () => {
-  UpowerProxyMock._state.update({
-    state: DeviceState.DISCHARGING,
-    online: true,
-    percentage: 60,
-    warningLevel: DeviceLevel.NONE
-  });
-  Extension._mock.update({ ac: "balanced", bat: "power-saver" });
-
-  const p = new AutoPowerProfile();
-  p.enable();
-  await sleep(10);
-
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
-
-  LinePowerProxyMock._state.update({ online: false });
-  await sleep(10);
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
-
-  LinePowerProxyMock._state.update({ online: true });
-  await sleep(10);
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
-  p.disable();
-});
-
-test("handles PENDING_DISCHARGE state correctly", async () => {
-  UpowerProxyMock._state.update({
-    state: DeviceState.PENDING_DISCHARGE,
-    online: false,
-    percentage: 80,
-    warningLevel: DeviceLevel.NONE
-  });
-
-  Extension._mock.update({ ac: "performance", bat: "balanced" });
-
-  const p = new AutoPowerProfile();
-
-  p.enable();
-  await sleep(10);
-
-  // PENDING_DISCHARGE should use battery profile
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
-});
-
-test("switches profile when AC setting is changed", async () => {
-  UpowerProxyMock._state.update({
-    state: DeviceState.CHARGING,
-    percentage: 80,
-    warningLevel: DeviceLevel.NONE
-  });
-
-  Extension._mock.update({ ac: "performance" });
-
-  const p = new AutoPowerProfile();
-
-  p.enable();
-  await sleep(10);
-
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
-
-  // User changes AC default to balanced
-  Extension._mock.update({ ac: "balanced" });
-  await sleep(10);
-
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
-});
-
-test("switches profile when battery setting is changed", async () => {
-  UpowerProxyMock._state.update({
-    state: DeviceState.DISCHARGING,
-    percentage: 60,
-    warningLevel: DeviceLevel.NONE
-  });
-
-  Extension._mock.update({ bat: "balanced" });
-
-  const p = new AutoPowerProfile();
-
-  p.enable();
-  await sleep(10);
-
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
-
-  // User changes battery default to power-saver
-  Extension._mock.update({ bat: "power-saver" });
-  await sleep(10);
-
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
-});
-
-test("restores to balanced profile on disable", async () => {
-  UpowerProxyMock._state.state = DeviceState.CHARGING;
-  UpowerProxyMock._state.online = true;
-  UpowerProxyMock._state.percentage = 80;
-  UpowerProxyMock._state.warningLevel = DeviceLevel.NONE;
-
-  Extension._mock.state.ac = "performance";
-
-  const p = new AutoPowerProfile();
-
-  p.enable();
-  await sleep(10);
-
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
-
-  // Save reference before disable
-  const profileProxy = p._powerProfilesDbus._proxy;
-
-  p.disable();
-  await sleep(10);
-
-  // Check on the saved reference since p._powerProfilesDbus._proxy is nulled
-  expect(profileProxy.ActiveProfile).toBe("balanced");
-});
-
-test("transitions from LOW to CRITICAL warning level", async () => {
-  UpowerProxyMock._state.update({
-    state: DeviceState.DISCHARGING,
-    percentage: 50,
-    warningLevel: DeviceLevel.NONE
-  });
-
-  Extension._mock.update({ bat: "balanced" });
-
-  const p = new AutoPowerProfile();
-
-  p.enable();
-  await sleep(10);
-
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
-
-  // Battery gets low
-  UpowerProxyMock._state.update({
-    percentage: 15,
-    warningLevel: DeviceLevel.LOW
-  });
-  await sleep(10);
-
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
-
-  // Battery gets critical
-  UpowerProxyMock._state.update({
-    percentage: 8,
-    warningLevel: DeviceLevel.CRITICAL
-  });
-  await sleep(10);
-
-  // Should remain in power-saver
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
-});
-
-test("exits low battery mode when charged above threshold", async () => {
-  UpowerProxyMock._state.update({
-    state: DeviceState.DISCHARGING,
-    percentage: 15,
-    warningLevel: DeviceLevel.LOW
-  });
-
-  Extension._mock.update({ bat: "balanced" });
-
-  const p = new AutoPowerProfile();
-
-  p.enable();
-  await sleep(10);
-
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
-
-  // Connect charger and battery level increases
-  UpowerProxyMock._state.update({
-    state: DeviceState.CHARGING,
-    percentage: 25,
-    warningLevel: DeviceLevel.NONE
-  });
-  await sleep(10);
-
-  // Should switch to AC profile
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
-
-  // Disconnect charger but battery is no longer low
-  UpowerProxyMock._state.update({
-    state: DeviceState.DISCHARGING,
-    percentage: 25,
-    warningLevel: DeviceLevel.NONE
-  });
-  await sleep(10);
-
-  // Should use battery default, not power-saver
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
-});
-
-test("respects GNOME low battery setting when disabled", async () => {
-  const { SettingsMock } = require("./__mocks__/gi/Gio.js");
-
-  // Disable GNOME's automatic low battery power-saver
-  SettingsMock._state["power-saver-profile-on-low-battery"] = false;
-
-  UpowerProxyMock._state.update({
-    state: DeviceState.DISCHARGING,
-    percentage: 15,
-    warningLevel: DeviceLevel.LOW
-  });
-
-  Extension._mock.update({ bat: "balanced" });
-
-  const p = new AutoPowerProfile();
-
-  p.enable();
-  await sleep(10);
-
-  // Should use battery default instead of power-saver when GNOME setting is disabled
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
-
-  // Re-enable for other tests
-  SettingsMock._state["power-saver-profile-on-low-battery"] = true;
-});
-
-test("reacts to GNOME low battery setting changes", async () => {
-  const { SettingsMock } = require("./__mocks__/gi/Gio.js");
-
-  UpowerProxyMock._state.update({
-    state: DeviceState.DISCHARGING,
-    percentage: 15,
-    warningLevel: DeviceLevel.LOW
-  });
-
-  Extension._mock.update({ bat: "balanced" });
-
-  const p = new AutoPowerProfile();
-
-  p.enable();
-  await sleep(10);
-
-  // Initially should use power-saver (GNOME setting is enabled by default)
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
-
-  // Disable GNOME's automatic low battery power-saver
-  SettingsMock._state["power-saver-profile-on-low-battery"] = false;
-
-  // Trigger settings change
-  SettingsMock._state.handlers.forEach((handler) => handler());
-  await sleep(10);
-
-  // Should now use battery default
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
-
-  // Re-enable GNOME setting
-  SettingsMock._state["power-saver-profile-on-low-battery"] = true;
-
-  // Trigger settings change
-  SettingsMock._state.handlers.forEach((handler) => handler());
-  await sleep(10);
-
-  // Should go back to power-saver
-  expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
 });
 
 describe("Async Initialization & Race Conditions", () => {
@@ -759,10 +779,12 @@ describe("Async Initialization & Race Conditions", () => {
     const consoleErrorSpy = jest.spyOn(console, "error").mockImplementation();
     const consoleDebugSpy = jest.spyOn(console, "debug").mockImplementation();
 
-    UpowerProxyMock._state.state = DeviceState.CHARGING;
-    UpowerProxyMock._state.online = true;
-    UpowerProxyMock._state.percentage = 80;
-    UpowerProxyMock._state.warningLevel = DeviceLevel.NONE;
+    UpowerProxyMock._state.update({
+      state: DeviceState.CHARGING,
+      online: true,
+      percentage: 80,
+      warningLevel: DeviceLevel.NONE
+    });
 
     const p = new AutoPowerProfile();
     p.enable();
@@ -784,9 +806,11 @@ describe("Async Initialization & Race Conditions", () => {
   test("settings change during initialization waits for proxies", async () => {
     const consoleDebugSpy = jest.spyOn(console, "debug").mockImplementation();
 
-    UpowerProxyMock._state.state = DeviceState.CHARGING;
-    UpowerProxyMock._state.online = true;
-    UpowerProxyMock._state.percentage = 80;
+    UpowerProxyMock._state.update({
+      state: DeviceState.CHARGING,
+      online: true,
+      percentage: 80
+    });
 
     const p = new AutoPowerProfile();
     p.enable();
@@ -810,8 +834,10 @@ describe("Async Initialization & Race Conditions", () => {
   test("power state changes during initialization waits for proxies", async () => {
     const consoleDebugSpy = jest.spyOn(console, "debug").mockImplementation();
 
-    UpowerProxyMock._state.state = DeviceState.DISCHARGING;
-    UpowerProxyMock._state.percentage = 50;
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      percentage: 50
+    });
 
     const p = new AutoPowerProfile();
     p.enable();
@@ -837,9 +863,11 @@ describe("Async Initialization & Race Conditions", () => {
   test("rapid settings changes are handled correctly", async () => {
     const consoleDebugSpy = jest.spyOn(console, "debug").mockImplementation();
 
-    UpowerProxyMock._state.state = DeviceState.DISCHARGING;
-    UpowerProxyMock._state.percentage = 50;
-    UpowerProxyMock._state.warningLevel = DeviceLevel.NONE;
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      percentage: 50,
+      warningLevel: DeviceLevel.NONE
+    });
 
     const p = new AutoPowerProfile();
     p.enable();
@@ -1252,6 +1280,63 @@ describe("Weak AC Adapter Protection", () => {
     expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
   });
 
+  test("plugging in a weak adapter: stale line-power event ignored, then two battery events activate", async () => {
+    // Start on battery, discharging.
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      online: false,
+      percentage: 50,
+      warningLevel: DeviceLevel.NONE,
+      energyRate: 8
+    });
+
+    Extension._mock.update({ ac: "performance", bat: "balanced" });
+    Extension._mock.state["weak-adapter-protection"] = true;
+
+    const p = new AutoPowerProfile();
+    p.enable();
+    await sleep(10);
+
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("balanced");
+
+    // Plug in the weak adapter: the line-power device fires first while the
+    // battery device still reports the stale discharge. This event must
+    // re-evaluate the profile (switch to AC) but must NOT count toward the
+    // weak-adapter debounce.
+    LinePowerProxyMock._state.update({ online: true });
+    await sleep(10);
+
+    expect(p._weakAdapterSuspectedCount).toBe(0);
+    expect(p._weakAdapterModeActive).toBe(false);
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
+
+    // The battery device now reports the genuine sustained discharge (event 1).
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      online: true,
+      percentage: 49,
+      warningLevel: DeviceLevel.NONE,
+      energyRate: 8
+    });
+    await sleep(10);
+    expect(p._weakAdapterSuspectedCount).toBe(1);
+    expect(p._weakAdapterModeActive).toBe(false);
+
+    // A second genuine battery event (event 2) crosses the threshold.
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      online: true,
+      percentage: 48,
+      warningLevel: DeviceLevel.NONE,
+      energyRate: 8
+    });
+    await sleep(10);
+    expect(p._weakAdapterModeActive).toBe(true);
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
+
+    p.disable();
+  });
+
   test("charging threshold: single DISCHARGING event does not activate (counter resets on PENDING_CHARGE)", async () => {
     UpowerProxyMock._state.update({
       state: DeviceState.CHARGING,
@@ -1350,7 +1435,6 @@ describe("Error Handling & Defensive Programming", () => {
   test("switchProfile has defensive guards when proxy undefined", () => {
     const consoleDebugSpy = jest.spyOn(console, "debug").mockImplementation();
 
-    const { PowerProfilesDbus } = require("../lib/powerProfilesDbus.js");
     const dbus = new PowerProfilesDbus();
 
     dbus.switchProfile("performance");
@@ -1365,8 +1449,6 @@ describe("Error Handling & Defensive Programming", () => {
   test("distinguishes proxy not ready from profile not available", () => {
     const consoleDebugSpy = jest.spyOn(console, "debug").mockImplementation();
     const consoleErrorSpy = jest.spyOn(console, "error").mockImplementation();
-
-    const { PowerProfilesDbus } = require("../lib/powerProfilesDbus.js");
 
     // Scenario 1: Proxy undefined (should be debug message)
     const dbus1 = new PowerProfilesDbus();
@@ -1391,7 +1473,6 @@ describe("Error Handling & Defensive Programming", () => {
   test("error message includes list of available profiles", () => {
     const consoleErrorSpy = jest.spyOn(console, "error").mockImplementation();
 
-    const { PowerProfilesDbus } = require("../lib/powerProfilesDbus.js");
     const dbus = new PowerProfilesDbus();
     dbus._proxy = new PowerProfilesProxyMock(null, null, null, () => {});
 
@@ -1411,7 +1492,6 @@ describe("Error Handling & Defensive Programming", () => {
   test("handles missing Profiles property gracefully", () => {
     const consoleWarnSpy = jest.spyOn(console, "warn").mockImplementation();
 
-    const { PowerProfilesDbus } = require("../lib/powerProfilesDbus.js");
     const dbus = new PowerProfilesDbus();
 
     // Proxy exists but Profiles is undefined (DBus communication issue)
