@@ -41,6 +41,7 @@ beforeEach(() => {
 afterEach(() => {
   // restore the spy created with spyOn
   jest.restoreAllMocks();
+  jest.useRealTimers();
 });
 
 describe("Enable & basic profile switching", () => {
@@ -944,14 +945,14 @@ describe("Weak AC Adapter Protection", () => {
     });
     await sleep(10);
 
-    // energyRate=0 → weakAdapterSuspected=false → counter stays at 0
-    expect(p._weakAdapterSuspectedCount).toBe(0);
+    // energyRate=0 → weakAdapterSuspected=false → no confirmation is scheduled
+    expect(p._weakAdapterDebounceTimerId).toBeNull();
     expect(p._weakAdapterModeActive).toBe(false);
     // onBattery=false with AC online → switches to AC profile
     expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
   });
 
-  test("feature on: Online=true with sustained DISCHARGING activates power-saver after two consecutive events", async () => {
+  test("feature on: sustained DISCHARGING activates power-saver after the confirmation window", async () => {
     UpowerProxyMock._state.update({
       state: DeviceState.CHARGING,
       online: true,
@@ -968,7 +969,9 @@ describe("Weak AC Adapter Protection", () => {
 
     expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
 
-    // First suspected event — counter increments to 1, not yet active
+    jest.useFakeTimers();
+
+    // Suspicion starts a single confirmation timer — no immediate activation
     UpowerProxyMock._state.update({
       state: DeviceState.DISCHARGING,
       online: true,
@@ -976,13 +979,12 @@ describe("Weak AC Adapter Protection", () => {
       warningLevel: DeviceLevel.NONE,
       energyRate: 5
     });
-    await sleep(10);
 
-    expect(p._weakAdapterSuspectedCount).toBe(1);
+    expect(p._weakAdapterDebounceTimerId).not.toBeNull();
     expect(p._weakAdapterModeActive).toBe(false);
     expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
 
-    // Second consecutive suspected event — activates
+    // Further events must not shorten the confirmation window
     UpowerProxyMock._state.update({
       state: DeviceState.DISCHARGING,
       online: true,
@@ -990,14 +992,24 @@ describe("Weak AC Adapter Protection", () => {
       warningLevel: DeviceLevel.NONE,
       energyRate: 5
     });
-    await sleep(10);
 
-    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
+    await jest.advanceTimersByTimeAsync(
+      (p._weakAdapterDebounceSeconds - 1) * 1000
+    );
+    expect(p._weakAdapterModeActive).toBe(false);
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
+
+    // Window elapsed with the condition still present → activates
+    await jest.advanceTimersByTimeAsync(1000);
     expect(p._weakAdapterModeActive).toBe(true);
-    expect(p._weakAdapterSuspectedCount).toBe(2);
+    expect(p._weakAdapterDebounceTimerId).toBeNull();
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
+
+    p.disable();
+    jest.useRealTimers();
   });
 
-  test("counter resets when adapter charges normally before activation threshold", async () => {
+  test("pending confirmation is cancelled when adapter charges normally before the window elapses", async () => {
     UpowerProxyMock._state.update({
       state: DeviceState.DISCHARGING,
       online: false,
@@ -1012,7 +1024,9 @@ describe("Weak AC Adapter Protection", () => {
     p.enable();
     await sleep(10);
 
-    // First suspected event — counter increments to 1
+    jest.useFakeTimers();
+
+    // Suspicion starts the confirmation timer
     UpowerProxyMock._state.update({
       state: DeviceState.DISCHARGING,
       online: true,
@@ -1020,22 +1034,160 @@ describe("Weak AC Adapter Protection", () => {
       warningLevel: DeviceLevel.NONE,
       energyRate: 5
     });
-    await sleep(10);
 
-    expect(p._weakAdapterSuspectedCount).toBe(1);
+    expect(p._weakAdapterDebounceTimerId).not.toBeNull();
+    expect(p._weakAdapterModeActive).toBe(false);
 
-    // Battery transitions to CHARGING — condition clears, counter resets
+    // Battery transitions to CHARGING — condition clears, timer is cancelled
     UpowerProxyMock._state.update({
       state: DeviceState.CHARGING,
       online: true,
       percentage: 50,
       warningLevel: DeviceLevel.NONE
     });
-    await sleep(10);
 
-    expect(p._weakAdapterSuspectedCount).toBe(0);
+    expect(p._weakAdapterDebounceTimerId).toBeNull();
+
+    // Past the original deadline the mode must still not be active
+    await jest.advanceTimersByTimeAsync(p._weakAdapterDebounceSeconds * 1000);
+
     expect(p._weakAdapterModeActive).toBe(false);
     expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
+
+    p.disable();
+    jest.useRealTimers();
+  });
+
+  test("condition clearing restarts a full confirmation window", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.CHARGING,
+      online: true,
+      percentage: 50,
+      warningLevel: DeviceLevel.NONE
+    });
+
+    Extension._mock.update({ ac: "performance" });
+    Extension._mock.state["weak-adapter-protection"] = true;
+
+    const p = new AutoPowerProfile();
+    p.enable();
+    await sleep(10);
+
+    jest.useFakeTimers();
+
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      online: true,
+      percentage: 50,
+      warningLevel: DeviceLevel.NONE,
+      energyRate: 5
+    });
+    expect(p._weakAdapterDebounceTimerId).not.toBeNull();
+
+    // Spend part of the first window, then clear the condition
+    await jest.advanceTimersByTimeAsync(20000);
+    UpowerProxyMock._state.update({
+      state: DeviceState.CHARGING,
+      online: true,
+      percentage: 50,
+      warningLevel: DeviceLevel.NONE
+    });
+    expect(p._weakAdapterDebounceTimerId).toBeNull();
+
+    // Suspicion returns — a brand new full window starts
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      online: true,
+      percentage: 49,
+      warningLevel: DeviceLevel.NONE,
+      energyRate: 5
+    });
+    expect(p._weakAdapterDebounceTimerId).not.toBeNull();
+
+    // 20s from the second suspicion is not enough (first window already spent 20s)
+    await jest.advanceTimersByTimeAsync(20000);
+    expect(p._weakAdapterModeActive).toBe(false);
+
+    await jest.advanceTimersByTimeAsync(10000);
+    expect(p._weakAdapterModeActive).toBe(true);
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
+
+    p.disable();
+    jest.useRealTimers();
+  });
+
+  test("disable cancels a pending confirmation window", async () => {
+    UpowerProxyMock._state.update({
+      state: DeviceState.CHARGING,
+      online: true,
+      percentage: 50,
+      warningLevel: DeviceLevel.NONE
+    });
+
+    Extension._mock.update({ ac: "performance" });
+    Extension._mock.state["weak-adapter-protection"] = true;
+
+    const p = new AutoPowerProfile();
+    p.enable();
+    await sleep(10);
+
+    jest.useFakeTimers();
+
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      online: true,
+      percentage: 50,
+      warningLevel: DeviceLevel.NONE,
+      energyRate: 5
+    });
+    expect(p._weakAdapterDebounceTimerId).not.toBeNull();
+
+    p.disable();
+    expect(p._weakAdapterDebounceTimerId).toBeNull();
+
+    await jest.advanceTimersByTimeAsync(p._weakAdapterDebounceSeconds * 1000);
+    expect(p._weakAdapterModeActive).toBe(false);
+
+    jest.useRealTimers();
+  });
+
+  test("startup with a suspected weak adapter starts a full confirmation window", async () => {
+    // Extension enabled while the adapter is already too weak to charge.
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      online: true,
+      percentage: 50,
+      warningLevel: DeviceLevel.NONE,
+      energyRate: 5
+    });
+
+    Extension._mock.update({ ac: "performance" });
+    Extension._mock.state["weak-adapter-protection"] = true;
+
+    const p = new AutoPowerProfile();
+    p.enable();
+    await sleep(10);
+
+    // Startup may start the window, but it must not count as a completed event
+    expect(p._weakAdapterDebounceTimerId).not.toBeNull();
+    expect(p._weakAdapterModeActive).toBe(false);
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
+
+    // A battery update does not shorten the window started at startup
+    UpowerProxyMock._state.update({
+      state: DeviceState.DISCHARGING,
+      online: true,
+      percentage: 49,
+      warningLevel: DeviceLevel.NONE,
+      energyRate: 5
+    });
+    await sleep(10);
+
+    expect(p._weakAdapterModeActive).toBe(false);
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
+
+    p.disable();
+    expect(p._weakAdapterDebounceTimerId).toBeNull();
   });
 
   // Helper: put extension directly into weak adapter mode without going through debounce
@@ -1202,8 +1354,8 @@ describe("Weak AC Adapter Protection", () => {
     });
     await sleep(10);
 
-    // Counter must stay at 0 — energyRate=0 means weakAdapterSuspected=false
-    expect(p._weakAdapterSuspectedCount).toBe(0);
+    // No confirmation timer — energyRate=0 means weakAdapterSuspected=false
+    expect(p._weakAdapterDebounceTimerId).toBeNull();
     expect(p._weakAdapterModeActive).toBe(false);
     expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
   });
@@ -1228,12 +1380,12 @@ describe("Weak AC Adapter Protection", () => {
     LinePowerProxyMock._state.update({ online: true });
     await sleep(10);
 
-    expect(p._weakAdapterSuspectedCount).toBe(0);
+    expect(p._weakAdapterDebounceTimerId).toBeNull();
     expect(p._weakAdapterModeActive).toBe(false);
     expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
   });
 
-  test("genuine weak adapter with sustained energyRate>0 activates after two consecutive events", async () => {
+  test("genuine weak adapter with sustained energyRate>0 activates after the confirmation window", async () => {
     // Scenario: underpowered adapter — battery drains continuously despite AC being online.
     UpowerProxyMock._state.update({
       state: DeviceState.CHARGING,
@@ -1252,7 +1404,9 @@ describe("Weak AC Adapter Protection", () => {
 
     expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
 
-    // First event — counter increments to 1, not yet active
+    jest.useFakeTimers();
+
+    // Suspicion starts a single confirmation window
     UpowerProxyMock._state.update({
       state: DeviceState.DISCHARGING,
       online: true,
@@ -1260,13 +1414,12 @@ describe("Weak AC Adapter Protection", () => {
       warningLevel: DeviceLevel.NONE,
       energyRate: 8
     });
-    await sleep(10);
 
-    expect(p._weakAdapterSuspectedCount).toBe(1);
+    expect(p._weakAdapterDebounceTimerId).not.toBeNull();
     expect(p._weakAdapterModeActive).toBe(false);
     expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
 
-    // Second event — activates
+    // Duplicate battery events do not shorten the window
     UpowerProxyMock._state.update({
       state: DeviceState.DISCHARGING,
       online: true,
@@ -1274,13 +1427,23 @@ describe("Weak AC Adapter Protection", () => {
       warningLevel: DeviceLevel.NONE,
       energyRate: 8
     });
-    await sleep(10);
+    await jest.advanceTimersByTimeAsync(
+      (p._weakAdapterDebounceSeconds - 1) * 1000
+    );
+    expect(p._weakAdapterModeActive).toBe(false);
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
 
+    // Window elapsed with sustained discharge → activates
+    await jest.advanceTimersByTimeAsync(1000);
     expect(p._weakAdapterModeActive).toBe(true);
+    expect(p._weakAdapterDebounceTimerId).toBeNull();
     expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
+
+    p.disable();
+    jest.useRealTimers();
   });
 
-  test("plugging in a weak adapter: stale line-power event ignored, then two battery events activate", async () => {
+  test("plugging in a weak adapter: stale line-power event ignored, battery events confirm after the window", async () => {
     // Start on battery, discharging.
     UpowerProxyMock._state.update({
       state: DeviceState.DISCHARGING,
@@ -1301,16 +1464,18 @@ describe("Weak AC Adapter Protection", () => {
 
     // Plug in the weak adapter: the line-power device fires first while the
     // battery device still reports the stale discharge. This event must
-    // re-evaluate the profile (switch to AC) but must NOT count toward the
-    // weak-adapter debounce.
+    // re-evaluate the profile (switch to AC) but must NOT start the
+    // weak-adapter confirmation window.
     LinePowerProxyMock._state.update({ online: true });
     await sleep(10);
 
-    expect(p._weakAdapterSuspectedCount).toBe(0);
+    expect(p._weakAdapterDebounceTimerId).toBeNull();
     expect(p._weakAdapterModeActive).toBe(false);
     expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
 
-    // The battery device now reports the genuine sustained discharge (event 1).
+    jest.useFakeTimers();
+
+    // The battery device now reports the genuine sustained discharge.
     UpowerProxyMock._state.update({
       state: DeviceState.DISCHARGING,
       online: true,
@@ -1318,11 +1483,12 @@ describe("Weak AC Adapter Protection", () => {
       warningLevel: DeviceLevel.NONE,
       energyRate: 8
     });
-    await sleep(10);
-    expect(p._weakAdapterSuspectedCount).toBe(1);
+
+    const timerId = p._weakAdapterDebounceTimerId;
+    expect(timerId).not.toBeNull();
     expect(p._weakAdapterModeActive).toBe(false);
 
-    // A second genuine battery event (event 2) crosses the threshold.
+    // A further battery event must not restart or shorten the window.
     UpowerProxyMock._state.update({
       state: DeviceState.DISCHARGING,
       online: true,
@@ -1330,14 +1496,22 @@ describe("Weak AC Adapter Protection", () => {
       warningLevel: DeviceLevel.NONE,
       energyRate: 8
     });
-    await sleep(10);
+    expect(p._weakAdapterDebounceTimerId).toBe(timerId);
+
+    await jest.advanceTimersByTimeAsync(
+      (p._weakAdapterDebounceSeconds - 1) * 1000
+    );
+    expect(p._weakAdapterModeActive).toBe(false);
+
+    await jest.advanceTimersByTimeAsync(1000);
     expect(p._weakAdapterModeActive).toBe(true);
     expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
 
     p.disable();
+    jest.useRealTimers();
   });
 
-  test("charging threshold: single DISCHARGING event does not activate (counter resets on PENDING_CHARGE)", async () => {
+  test("charging threshold: single DISCHARGING event does not activate when PENDING_CHARGE clears the window", async () => {
     UpowerProxyMock._state.update({
       state: DeviceState.CHARGING,
       online: true,
@@ -1352,7 +1526,9 @@ describe("Weak AC Adapter Protection", () => {
     p.enable();
     await sleep(10);
 
-    // Battery briefly shows DISCHARGING at threshold — first event increments counter to 1
+    jest.useFakeTimers();
+
+    // Battery briefly shows DISCHARGING at threshold — confirmation window starts
     UpowerProxyMock._state.update({
       state: DeviceState.DISCHARGING,
       online: true,
@@ -1360,26 +1536,30 @@ describe("Weak AC Adapter Protection", () => {
       warningLevel: DeviceLevel.NONE,
       energyRate: 5
     });
-    await sleep(10);
 
-    expect(p._weakAdapterSuspectedCount).toBe(1);
+    expect(p._weakAdapterDebounceTimerId).not.toBeNull();
     expect(p._weakAdapterModeActive).toBe(false);
 
-    // Battery settles to PENDING_CHARGE — not DISCHARGING, weakAdapterSuspected=false, counter resets
+    // Battery settles to PENDING_CHARGE — condition clears and the window is cancelled
     UpowerProxyMock._state.update({
       state: DeviceState.PENDING_CHARGE,
       online: true,
       percentage: 80,
       warningLevel: DeviceLevel.NONE
     });
-    await sleep(10);
 
-    expect(p._weakAdapterSuspectedCount).toBe(0);
+    expect(p._weakAdapterDebounceTimerId).toBeNull();
+
+    await jest.advanceTimersByTimeAsync(p._weakAdapterDebounceSeconds * 1000);
+
     expect(p._weakAdapterModeActive).toBe(false);
     expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("performance");
+
+    p.disable();
+    jest.useRealTimers();
   });
 
-  test("counter does not increment further after weak adapter mode is already active", async () => {
+  test("no confirmation timer is scheduled after weak adapter mode is active", async () => {
     UpowerProxyMock._state.update({
       state: DeviceState.CHARGING,
       online: true,
@@ -1394,28 +1574,12 @@ describe("Weak AC Adapter Protection", () => {
     p.enable();
     await sleep(10);
 
-    // Two events to activate
-    UpowerProxyMock._state.update({
-      state: DeviceState.DISCHARGING,
-      online: true,
-      percentage: 49,
-      warningLevel: DeviceLevel.NONE,
-      energyRate: 5
-    });
-    await sleep(10);
-    UpowerProxyMock._state.update({
-      state: DeviceState.DISCHARGING,
-      online: true,
-      percentage: 48,
-      warningLevel: DeviceLevel.NONE,
-      energyRate: 5
-    });
-    await sleep(10);
-
+    await activateWeakAdapterMode(p);
     expect(p._weakAdapterModeActive).toBe(true);
-    const countAfterActivation = p._weakAdapterSuspectedCount;
+    expect(p._weakAdapterDebounceTimerId).toBeNull();
+    expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
 
-    // Further events do not increment counter
+    // Further suspected events must not schedule another confirmation window
     UpowerProxyMock._state.update({
       state: DeviceState.DISCHARGING,
       online: true,
@@ -1425,9 +1589,11 @@ describe("Weak AC Adapter Protection", () => {
     });
     await sleep(10);
 
-    expect(p._weakAdapterSuspectedCount).toBe(countAfterActivation);
+    expect(p._weakAdapterDebounceTimerId).toBeNull();
     expect(p._weakAdapterModeActive).toBe(true);
     expect(p._powerProfilesDbus._proxy.ActiveProfile).toBe("power-saver");
+
+    p.disable();
   });
 });
 
