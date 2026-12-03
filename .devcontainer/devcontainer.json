@@ -1,0 +1,22 @@
+{
+  "name": "Adaptive Brightness (GNOME Shell extension)",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  "remoteUser": "node",
+  "runArgs": ["--cap-drop=ALL", "--security-opt=no-new-privileges"],
+  "postCreateCommand": "bash .devcontainer/post-create.sh",
+  "containerEnv": {
+    "GSETTINGS_SCHEMA_DIR": "${containerWorkspaceFolder}/schemas"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": ["esbenp.prettier-vscode", "Orta.vscode-jest"],
+      "settings": {
+        "terminal.integrated.defaultProfile.linux": "bash",
+        "jest.jestCommandLine": "node --experimental-vm-modules node_modules/jest/bin/jest.js",
+        "jest.runMode": "on-demand"
+      }
+    }
+  }
+}
