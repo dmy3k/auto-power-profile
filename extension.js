@@ -22,10 +22,12 @@ export default class AutoPowerProfile extends Extension {
   _currentProfile;
   _requestedProfile;
 
-  // Consecutive-event counter: incremented each UPower event where weakAdapterSuspected=true.
-  // Activates weak-adapter mode at >= 2 (confirms ~30s of sustained discharge).
-  // Resets to 0 when the condition clears; _weakAdapterModeActive stays latched until AC unplug.
-  _weakAdapterSuspectedCount = 0;
+  // Time-based confirmation: weak-adapter mode activates only after the suspicion
+  // condition has persisted continuously for _weakAdapterDebounceSeconds.
+  // The pending timer is cancelled when the condition clears; once activated,
+  // _weakAdapterModeActive stays latched until AC unplug.
+  _weakAdapterDebounceTimerId = null;
+  _weakAdapterDebounceSeconds = 30;
   _weakAdapterModeActive = false;
 
   _perfDebounceTimerId;
@@ -285,7 +287,7 @@ export default class AutoPowerProfile extends Extension {
     };
   }
 
-  _updateWeakAdapterState(powerState, countEvent) {
+  _updateWeakAdapterState(powerState, allowWeakAdapterDebounce) {
     if (!this._settings?.weakAdapterProtectionEnabled) {
       this._resetWeakAdapterState();
       return;
@@ -293,28 +295,73 @@ export default class AutoPowerProfile extends Extension {
 
     if (powerState.onBattery) {
       this._resetWeakAdapterState();
-    } else if (powerState.weakAdapterSuspected) {
-      if (countEvent && !this._weakAdapterModeActive) {
-        this._weakAdapterSuspectedCount++;
-        if (this._weakAdapterSuspectedCount >= 2) {
-          this._weakAdapterModeActive = true;
-          this._notifier?.notify(
-            _(
-              "Low power adapter detected. Switched to Power Saver — charging will resume in a few seconds"
-            ),
-            { isTransient: true }
-          );
+      return;
+    }
+
+    if (!powerState.weakAdapterSuspected) {
+      // Condition cleared — drop a pending confirmation but keep the active
+      // latch until AC unplug to avoid oscillating profiles.
+      this._cancelWeakAdapterDebounce();
+      return;
+    }
+
+    if (this._weakAdapterModeActive) {
+      this._cancelWeakAdapterDebounce();
+      return;
+    }
+
+    if (allowWeakAdapterDebounce && this._weakAdapterDebounceTimerId === null) {
+      this._weakAdapterDebounceTimerId = GLib.timeout_add_seconds(
+        GLib.PRIORITY_DEFAULT,
+        this._weakAdapterDebounceSeconds,
+        () => {
+          this._weakAdapterDebounceTimerId = null;
+          this._confirmWeakAdapterMode();
+          return GLib.SOURCE_REMOVE;
         }
-      }
-    } else {
-      // Condition cleared — reset counter only; keep active latch until AC unplug
-      this._weakAdapterSuspectedCount = 0;
+      );
+    }
+  }
+
+  /**
+   * Activate weak-adapter mode only if the suspicion condition is still present
+   * when the full confirmation window has elapsed.
+   */
+  _confirmWeakAdapterMode() {
+    const powerState = this._upowerDbus?.getPowerState();
+
+    if (
+      !powerState ||
+      !this._settings?.weakAdapterProtectionEnabled ||
+      powerState.onBattery ||
+      !powerState.weakAdapterSuspected ||
+      this._weakAdapterModeActive
+    ) {
+      return;
+    }
+
+    this._weakAdapterModeActive = true;
+    this._notifier?.notify(
+      _(
+        "Low power adapter detected. Switched to Power Saver — charging will resume in a few seconds"
+      ),
+      { isTransient: true }
+    );
+
+    // Apply the override without scheduling another confirmation window.
+    this._checkProfile(false);
+  }
+
+  _cancelWeakAdapterDebounce() {
+    if (this._weakAdapterDebounceTimerId !== null) {
+      GLib.Source.remove(this._weakAdapterDebounceTimerId);
+      this._weakAdapterDebounceTimerId = null;
     }
   }
 
   _resetWeakAdapterState() {
+    this._cancelWeakAdapterDebounce();
     this._weakAdapterModeActive = false;
-    this._weakAdapterSuspectedCount = 0;
   }
 
   _clearCurrentPowerState() {
@@ -324,12 +371,12 @@ export default class AutoPowerProfile extends Extension {
     this._resetWeakAdapterState();
   }
 
-  _checkProfile = (countWeakAdapterEvent = true) => {
+  _checkProfile = (allowWeakAdapterDebounce = true) => {
     const rawPowerState = this._upowerDbus?.getPowerState();
     if (!rawPowerState) {
       return;
     }
-    this._updateWeakAdapterState(rawPowerState, countWeakAdapterEvent);
+    this._updateWeakAdapterState(rawPowerState, allowWeakAdapterDebounce);
     const newState = this._getConfiguredPowerState(rawPowerState);
 
     if (!newState || !this._powerProfilesDbus) {
